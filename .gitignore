@@ -36,3 +36,6 @@ TASKLIST.md
 Thumbs.db
 .vscode/
 .idea/
+
+# Personal, OP-specific mortgage message parser - not a supported feature
+finance_parser/budgeting/enrich_mortgage_payment.py
