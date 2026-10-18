@@ -143,6 +143,7 @@ def parse_file(path: Path, imported_at: str) -> pd.DataFrame:
             "MerchantCategory": normalise_text(row.get("Merchant Category", "")),
             "SourceFile": path.name,
             "Owner": "",
+            "TransactionType": "",
         })
 
     out = pd.DataFrame(rows)

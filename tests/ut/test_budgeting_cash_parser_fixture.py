@@ -221,3 +221,75 @@ def test_cash_raw_ids_differ_for_same_content_different_entry_id(tmp_path):
     # text must not collapse into a single RawID.
     assert len(df) == 2
     assert df.iloc[0]["RawID"] != df.iloc[1]["RawID"]
+
+
+def _write_cash_workbook(path, rows, with_transaction_type=True):
+    from openpyxl import Workbook
+
+    header = ["EntryID", "Date", "Owner", "Amount", "Currency", "Description", "RawReceiver", "ExportDate"]
+    if with_transaction_type:
+        header.append("TransactionType")
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "CashEntries"
+    ws.append(header)
+    for row in rows:
+        ws.append(row if with_transaction_type else row[:-1])
+    wb.save(path)
+
+
+def test_explicit_virtual_transaction_type_flows_to_unified(tmp_path):
+    from finance_parser.common import raw_to_unified_rows
+
+    path = tmp_path / "cash_virtual.xlsx"
+    _write_cash_workbook(path, [
+        ["CASH-0010", "2026-04-02", "PERSON_A", 300, "EUR", "Gift: test painting", "Test relative", "2026-04-05", "virtual"],
+        ["CASH-0011", "2026-04-02", "PERSON_A", -300, "EUR", "Test painting", "Test art shop", "2026-04-05", "Virtual"],
+    ])
+
+    df = cash.parse_file(path, "2026-04-05 12:00:00")
+    assert list(df["TransactionType"]) == ["Virtual", "Virtual"]
+    assert all(df["SourceBank"] == "CASH")
+
+    unified = raw_to_unified_rows(df)
+    assert list(unified["TransactionType"]) == ["Virtual", "Virtual"]
+
+
+def test_blank_transaction_type_falls_back_to_source_bank_default(tmp_path):
+    from finance_parser.common import raw_to_unified_rows
+
+    path = tmp_path / "cash_blank_type.xlsx"
+    _write_cash_workbook(path, [
+        ["CASH-0012", "2026-04-03", "PERSON_A", -4, "EUR", "Test snack", "Kioski", "2026-04-05", ""],
+        ["VINTED-0010", "2026-04-03", "PERSON_B", 12, "EUR", "Vinted sale: Test scarf", "VINTED", "2026-04-05", None],
+    ])
+
+    unified = raw_to_unified_rows(cash.parse_file(path, "2026-04-05 12:00:00"))
+    assert list(unified["TransactionType"]) == ["Cash", "Virtual"]
+
+
+def test_disallowed_transaction_type_raises_with_entry_id(tmp_path):
+    import pytest
+
+    for bad in ["Bank", "Virtaul"]:
+        path = tmp_path / f"cash_bad_{bad}.xlsx"
+        _write_cash_workbook(path, [
+            ["CASH-0013", "2026-04-04", "PERSON_A", -7, "EUR", "Test item", "Test shop", "2026-04-05", bad],
+        ])
+        with pytest.raises(ValueError, match="CASH-0013"):
+            cash.parse_file(path, "2026-04-05 12:00:00")
+
+
+def test_transaction_type_does_not_change_row_identity(tmp_path):
+    row = ["CASH-0014", "2026-04-06", "PERSON_A", -9, "EUR", "Test item", "Test shop", "2026-04-07", "Virtual"]
+    with_path = tmp_path / "with_type.xlsx"
+    without_path = tmp_path / "without_type.xlsx"
+    _write_cash_workbook(with_path, [row])
+    _write_cash_workbook(without_path, [row], with_transaction_type=False)
+
+    imported_at = "2026-04-07 12:00:00"
+    assert cash.parse_file(with_path, imported_at).iloc[0]["RawID"] == cash.parse_file(without_path, imported_at).iloc[0]["RawID"]
+    assert (
+        cash.parse_bank_raw_rows(with_path, imported_at).iloc[0]["BankRawExportID"]
+        == cash.parse_bank_raw_rows(without_path, imported_at).iloc[0]["BankRawExportID"]
+    )

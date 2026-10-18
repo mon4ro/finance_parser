@@ -71,7 +71,18 @@ OPTIONAL_METADATA_COLUMNS = [
     # Description-prefix matching isn't. Optional - a plain physical cash
     # entry has no need for it and can leave it blank, same as today.
     "Type",
+    # Optional per-row override of UnifiedTransactions' TransactionType -
+    # see ALLOWED_TRANSACTION_TYPES below.
+    "TransactionType",
 ]
+
+# Blank keeps the SourceBank-derived default (Cash, or Virtual for VINTED-
+# rows). "Virtual" means value that never passed through any of the
+# household's accounts (a physical gift, service-provider credit, ...).
+# "Bank" is deliberately not accepted: anything that passed through a bank
+# account is already in that bank's own export, so typing it here would
+# double-count it.
+ALLOWED_TRANSACTION_TYPES = {"CASH": "Cash", "VIRTUAL": "Virtual"}
 
 REQUIRED_COLUMNS = CASH_COLUMNS
 
@@ -92,6 +103,18 @@ def source_bank_for_entry_id(entry_id: object) -> str:
     if normalise_text(entry_id).upper().startswith(VINTED_ENTRY_ID_PREFIX):
         return VINTED_SOURCE_BANK
     return SOURCE_BANK
+
+
+def normalise_transaction_type(value: object, entry_id: object) -> str:
+    key = normalise_text(value).upper()
+    if key == "":
+        return ""
+    if key not in ALLOWED_TRANSACTION_TYPES:
+        raise ValueError(
+            f"{normalise_text(entry_id)}: TransactionType {normalise_text(value)!r} "
+            f"not allowed in CashEntries (use Cash, Virtual, or leave blank)"
+        )
+    return ALLOWED_TRANSACTION_TYPES[key]
 
 
 def make_raw_id(row: pd.Series) -> str:
@@ -160,6 +183,12 @@ def parse_file(path: Path, imported_at: str) -> pd.DataFrame:
         df["Type"].map(lambda v: normalise_text(v).upper()) if "Type" in df.columns else ""
     )
     out["Description"] = df["Description"].map(normalise_text) if "Description" in df.columns else ""
+    # Deliberately not part of make_raw_id()/make_bank_raw_export_id():
+    # filling this in later on an existing row must not change its identity.
+    out["TransactionType"] = (
+        [normalise_transaction_type(v, e) for v, e in zip(df["TransactionType"], df["EntryID"])]
+        if "TransactionType" in df.columns else ""
+    )
     out["RawReceiver"] = df["RawReceiver"].map(normalise_text)
     out["ReceiverAccount"] = ""
     out["ReceiverBankBIC"] = ""

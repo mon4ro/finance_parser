@@ -147,6 +147,7 @@ def parse_file(path: Path, imported_at: str) -> pd.DataFrame:
     out["MerchantCategory"] = ""
     out["SourceFile"] = path.name
     out["Owner"] = ""
+    out["TransactionType"] = ""
 
     out["RawID"] = out.apply(make_raw_id, axis=1)
 

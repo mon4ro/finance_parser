@@ -80,6 +80,13 @@ RAW_COLUMNS = [
     # information at all. raw_to_unified_rows() prefers this explicit
     # value over the usual SourceAccount-based default when present.
     "Owner",
+    # Appended, same reasoning as Owner above. Blank for every parser except
+    # cash.py, where CashEntries.xlsx can state it directly ("Cash" or
+    # "Virtual" - Virtual meaning value that never passed through any of
+    # the household's accounts, e.g. a physical gift or service-provider
+    # credit). raw_to_unified_rows() prefers it over the SourceBank-based
+    # default when present.
+    "TransactionType",
 ]
 
 UNIFIED_COLUMNS = [
@@ -993,7 +1000,7 @@ def raw_to_unified_rows(raw_new: pd.DataFrame) -> pd.DataFrame:
             "RawID": row["RawID"],
             "SourceAccount": row["SourceAccount"],
             "SourceBank": row["SourceBank"],
-            "TransactionType": transaction_type_for_source_bank(row["SourceBank"]),
+            "TransactionType": normalise_text(row.get("TransactionType", "")) or transaction_type_for_source_bank(row["SourceBank"]),
             "Date": format_date(date),
             "Month": "" if pd.isna(parsed_date) else int(parsed_date.month),
             "Year": "" if pd.isna(parsed_date) else int(parsed_date.year),
