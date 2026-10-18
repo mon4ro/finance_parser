@@ -62,3 +62,57 @@ def test_dynamic_regex_group_from_message_with_condition():
     out, stats = apply_rules(df, [rule])
     assert out.loc[0, "NormalizedReceiver"] == "EXAMPLE MERCHANT"
     assert stats["fields_updated"] == 1
+
+
+def _review_notes_df(notes_values):
+    return pd.DataFrame([
+        {
+            "UnifiedID": f"U{i}",
+            "TransactionType": "Bank",
+            "RawReceiver": "Prisma Espoo",
+            "NormalizedReceiver": "MANUAL NAME",
+            "Include": "YES",
+            "Review/Notes": notes,
+        }
+        for i, notes in enumerate(notes_values, start=1)
+    ])
+
+
+def test_force_rule_does_not_override_row_with_review_notes():
+    df = _review_notes_df(["Checked by hand", ""])
+    rule = make_rule(set_values={"NormalizedReceiver": "PRISMA", "Include": "NO"}, overwrite_mode="FORCE")
+
+    updated, stats = apply_rules(df, [rule])
+
+    assert updated.loc[0, "NormalizedReceiver"] == "MANUAL NAME"
+    assert updated.loc[0, "Include"] == "YES"
+    assert updated.loc[1, "NormalizedReceiver"] == "PRISMA"
+    assert updated.loc[1, "Include"] == "NO"
+    assert stats["rows_protected_by_review_notes"] == 1
+
+
+def test_blank_only_fill_also_skips_row_with_review_notes():
+    df = _review_notes_df(["Checked by hand"])
+    df.loc[0, "NormalizedReceiver"] = ""
+
+    updated, stats = apply_rules(df, [make_rule()])
+
+    assert updated.loc[0, "NormalizedReceiver"] == ""
+    assert stats["rows_protected_by_review_notes"] == 1
+
+
+def test_whitespace_only_review_notes_counts_as_blank():
+    df = _review_notes_df(["   "])
+
+    updated, stats = apply_rules(df, [make_rule(overwrite_mode="FORCE")])
+
+    assert updated.loc[0, "NormalizedReceiver"] == "PRISMA"
+    assert stats["rows_protected_by_review_notes"] == 0
+
+
+def test_respect_review_notes_false_reaches_protected_rows():
+    df = _review_notes_df(["Checked by hand"])
+
+    updated, _ = apply_rules(df, [make_rule(overwrite_mode="FORCE")], respect_review_notes=False)
+
+    assert updated.loc[0, "NormalizedReceiver"] == "PRISMA"

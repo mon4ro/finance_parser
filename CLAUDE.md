@@ -109,13 +109,20 @@ thing is a maintenance trap.
   in settings/rules, never hardcoded assumptions in parser or common code
   beyond the existing generic keyword map.
 
-- **`Review/Notes`** — the categoriser's protection gate. A row is only
-  eligible for automatic categorisation while this cell is blank; once a
-  human writes anything in it, the categoriser leaves the row alone (unless
-  explicitly overridden with `--recategorise --all`, which is a destructive,
-  double-confirmed operation). This is how manual splits/overrides (e.g. the
-  S-Pankki grocery reimbursement split, done via an Excel macro) survive
-  repeated pipeline runs.
+- **`Review/Notes`** — the protection gate for both rule engines. A row is
+  only eligible for automatic normalisation *or* categorisation while this
+  cell is blank; once a human writes anything in it, neither the normaliser
+  (not even a `FORCE` rule) nor the categoriser touches the row. Every
+  READY row is covered, since the ReviewStatus formula requires
+  Review/Notes to be filled. The only overrides are explicit: the
+  categoriser's `--recategorise --all` (destructive, double-confirmed), and
+  the normaliser's `--run-rule RULEID --brute-force` (one rule at a time,
+  protected rows marked in the report, and writing them always requires
+  typing the rule ID, even with `--apply`). This is how manual splits/
+  overrides (e.g. the S-Pankki grocery reimbursement split, done via an
+  Excel macro) and manually corrected receivers survive repeated pipeline
+  runs. (The normaliser had no such gate before 2026-10-18 - a `FORCE` rule
+  silently overwrote manually corrected receivers/Include on reviewed rows.)
 
 - **`ReviewStatus`** — defined in the `UnifiedTransactions` schema and
   initialised to `""` when a row is created, but **no script currently

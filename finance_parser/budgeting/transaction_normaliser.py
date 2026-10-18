@@ -74,6 +74,15 @@ def is_split_row(row: pd.Series) -> bool:
     return text(row.get("TransactionType", "")).upper() == "SPLIT"
 
 
+def is_protected_by_review_notes(row: pd.Series) -> bool:
+    """
+    Same gate as the categoriser: once a human has written anything in
+    Review/Notes, rules no longer touch the row. Every READY row is covered,
+    since the ReviewStatus formula itself requires Review/Notes to be filled.
+    """
+    return not is_blank(row.get("Review/Notes", ""))
+
+
 def count_blank_normalized_receivers(df: pd.DataFrame, *, include_split_rows: bool = False) -> int:
     """Count blank NormalizedReceiver cells after rules are applied.
 
@@ -329,7 +338,12 @@ def can_write_field(current_value: object, overwrite_mode: str) -> bool:
     raise ValueError(f"Unsupported OverwriteMode: {overwrite_mode}")
 
 
-def apply_rules(unified: pd.DataFrame, rules: list[Rule]) -> tuple[pd.DataFrame, dict[str, int]]:
+def apply_rules(
+    unified: pd.DataFrame,
+    rules: list[Rule],
+    *,
+    respect_review_notes: bool = True,
+) -> tuple[pd.DataFrame, dict[str, int]]:
     out = unified.copy()
 
     for col in TARGET_FIELD_BY_SET_COLUMN.values():
@@ -340,6 +354,7 @@ def apply_rules(unified: pd.DataFrame, rules: list[Rule]) -> tuple[pd.DataFrame,
         "rows_checked": len(out),
         "rules_loaded": len(rules),
         "rows_skipped_split": 0,
+        "rows_protected_by_review_notes": 0,
         "rule_matches": 0,
         "fields_updated": 0,
         "fields_skipped_existing_value": 0,
@@ -352,6 +367,14 @@ def apply_rules(unified: pd.DataFrame, rules: list[Rule]) -> tuple[pd.DataFrame,
         # categorised by the user and must not be normalised automatically.
         if is_split_row(row):
             stats["rows_skipped_split"] += 1
+            continue
+
+        # Not even FORCE rules may override a reviewed row - a FORCE rule
+        # silently undoing manual NormalizedReceiver/Include corrections on
+        # annotated rows is exactly what this gate exists to prevent. The
+        # only way past it is --run-rule RULEID --brute-force.
+        if respect_review_notes and is_protected_by_review_notes(row):
+            stats["rows_protected_by_review_notes"] += 1
             continue
 
         for rule in rules:
@@ -430,7 +453,8 @@ def run_single_rule(
     rule_id: str,
     *,
     path: Path,
-) -> tuple[pd.DataFrame, list[dict[str, object]]]:
+    brute_force: bool = False,
+) -> tuple[pd.DataFrame, list[dict[str, object]], int]:
     """
     Narrowly re-apply ONE rule's effect to the rows it matches - including
     correcting a stale non-blank value, which a normal normaliser run
@@ -442,11 +466,13 @@ def run_single_rule(
     Only the rows whose recomputed value actually differs from what's
     there now are proposed as changes.
 
-    Note: unlike the categoriser, this engine has no Review/Notes-style
-    manual-override gate (see apply_rules() - it only skips split rows) -
-    a manually-corrected NormalizedReceiver/Include on a row matching the
-    target rule is not otherwise protected here, consistent with how a
-    normal normaliser run already behaves for split rows only.
+    Rows protected by Review/Notes (see is_protected_by_review_notes()) are
+    skipped, same as in a normal run, and only counted. With brute_force=True
+    they're included and marked "protected" in the proposal - the caller
+    (run_rule_command) is then responsible for the extra typed confirmation
+    before writing any of them.
+
+    Returns (updated, proposed, protected_rows_skipped).
     """
     target_rule = find_rule_by_id(rule_id, all_rules, path=path)
     target_fields = set(target_rule.set_values.keys())
@@ -454,6 +480,11 @@ def run_single_rule(
         raise ValueError(f"Rule {rule_id!r} does not set any field - nothing to recompute.")
 
     match_mask = unified.apply(lambda row: row_matches_rule(target_rule, row), axis=1)
+    protected_mask = unified.apply(is_protected_by_review_notes, axis=1)
+    protected_rows_skipped = 0
+    if not brute_force:
+        protected_rows_skipped = int((match_mask & protected_mask).sum())
+        match_mask = match_mask & ~protected_mask
     matched_idx = unified.index[match_mask]
 
     simulated = unified.copy()
@@ -461,7 +492,7 @@ def run_single_rule(
         if field in simulated.columns:
             simulated.loc[matched_idx, field] = ""
 
-    updated, _ = apply_rules(simulated, all_rules)
+    updated, _ = apply_rules(simulated, all_rules, respect_review_notes=not brute_force)
 
     proposed: list[dict[str, object]] = []
     for idx in matched_idx:
@@ -482,21 +513,34 @@ def run_single_rule(
                 "unified_id": text(unified.at[idx, "UnifiedID"]) if "UnifiedID" in unified.columns else "",
                 "raw_receiver": text(unified.at[idx, "RawReceiver"]) if "RawReceiver" in unified.columns else "",
                 "changes": row_changes,
+                "protected": bool(protected_mask.at[idx]),
             })
 
-    return updated, proposed
+    return updated, proposed, protected_rows_skipped
 
 
-def print_run_rule_report(rule_id: str, target_fields: set[str], proposed: list[dict[str, object]], rows_checked: int) -> None:
+def print_run_rule_report(
+    rule_id: str,
+    target_fields: set[str],
+    proposed: list[dict[str, object]],
+    rows_checked: int,
+    protected_rows_skipped: int = 0,
+) -> None:
     print(f"Rule {rule_id!r} targets field(s): {', '.join(sorted(target_fields))}")
     print(f"Rows checked: {rows_checked}")
+    if protected_rows_skipped:
+        print(
+            f"Skipped {protected_rows_skipped} matching row(s) protected by Review/Notes "
+            f"(use --brute-force to include them)."
+        )
     if not proposed:
         print("No changes proposed.")
         return
     print(f"Changed rows: {len(proposed)}")
     for item in proposed:
         fields = ", ".join(f"{f}: {old!r} -> {new!r}" for f, (old, new) in item["changes"].items())
-        print(f"  UnifiedID={item['unified_id']!r} RawReceiver={item['raw_receiver']!r} {fields}")
+        marker = "[PROTECTED] " if item.get("protected") else ""
+        print(f"  {marker}UnifiedID={item['unified_id']!r} RawReceiver={item['raw_receiver']!r} {fields}")
 
 
 def prompt_for_row_selection(proposed: list[dict[str, object]]) -> set[str]:
@@ -517,6 +561,7 @@ def run_rule_command(
     apply_all: bool,
     apply_rows: list[str] | None,
     dry_run: bool,
+    brute_force: bool = False,
 ) -> None:
     rules = load_rules(rules_path)
     target_rule = find_rule_by_id(rule_id, rules, path=rules_path)
@@ -526,8 +571,12 @@ def run_rule_command(
     sheets, unified = load_unified_from_workbook_values(workbook_path)
     print(f"Loaded sheets: {len(sheets)}")
 
-    updated, proposed = run_single_rule(unified, rules, rule_id, path=rules_path)
-    print_run_rule_report(rule_id, target_fields, proposed, rows_checked=len(unified))
+    updated, proposed, protected_rows_skipped = run_single_rule(
+        unified, rules, rule_id, path=rules_path, brute_force=brute_force
+    )
+    print_run_rule_report(
+        rule_id, target_fields, proposed, rows_checked=len(unified), protected_rows_skipped=protected_rows_skipped
+    )
 
     if not proposed:
         return
@@ -557,6 +606,20 @@ def run_rule_command(
         print("Nothing selected to apply - aborted.")
         return
 
+    # Deliberately not skippable by --apply/--apply-rows: overwriting a
+    # reviewed row always needs a person typing the rule ID.
+    protected_selected = [item for item in selected if item.get("protected")]
+    if protected_selected:
+        print()
+        print(
+            f"WARNING: --brute-force will overwrite {len(protected_selected)} row(s) "
+            f"protected by Review/Notes (marked [PROTECTED] above)."
+        )
+        typed = input(f"Type the rule ID ({target_rule.rule_id}) to confirm: ").strip()
+        if typed != target_rule.rule_id:
+            print("Confirmation did not match - aborted, workbook was not modified.")
+            return
+
     final = unified.copy()
     for item in selected:
         for field, (_, new_value) in item["changes"].items():
@@ -577,7 +640,12 @@ def run_rule_command(
         details=(
             f"Narrow re-application of rule {rule_id} ({RULES_SHEET}), targeting "
             f"field(s) {', '.join(sorted(target_fields))}. {len(proposed)} row(s) "
-            f"proposed, {len(selected)} applied."
+            f"proposed, {len(selected)} applied"
+            + (
+                f"; brute-force: {len(protected_selected)} Review/Notes-protected row(s) overwritten."
+                if protected_selected
+                else "."
+            )
         ),
         backup_file=None,
     )
@@ -644,12 +712,13 @@ def replace_unified_sheet_fresh_rebuild(
     sheets[UNIFIED_SHEET] = records_to_sheet_values(headers, records)
 
     details = (
-        "Fresh-rebuild write mode. Applied TransactionRules to non-split rows; "
+        "Fresh-rebuild write mode. Applied TransactionRules to non-split rows with blank Review/Notes; "
         f"rules loaded: {stats['rules_loaded']}; "
         f"rule matches: {stats['rule_matches']}; "
         f"fields updated: {stats['fields_updated']}; "
         f"skipped existing/manual fields: {stats['fields_skipped_existing_value']}; "
         f"split rows skipped: {stats['rows_skipped_split']}; "
+        f"rows protected by Review/Notes: {stats['rows_protected_by_review_notes']}; "
         f"blank NormalizedReceiver cells excluding split rows: {blank_normalized_receivers}"
     )
 
@@ -719,6 +788,15 @@ def main() -> None:
         default=None,
         help="With --run-rule: comma-separated UnifiedIDs to apply (skips the prompt, applies only these).",
     )
+    parser.add_argument(
+        "--brute-force",
+        action="store_true",
+        help=(
+            "With --run-rule: also include matching rows protected by a non-blank Review/Notes "
+            "(including every READY row). Writing any of them always requires typing the rule ID "
+            "to confirm, even with --apply/--apply-rows."
+        ),
+    )
 
     args = parser.parse_args()
 
@@ -737,11 +815,12 @@ def main() -> None:
             apply_all=args.apply,
             apply_rows=apply_rows,
             dry_run=args.dry_run,
+            brute_force=args.brute_force,
         )
         return
 
-    if args.apply or args.apply_rows:
-        parser.error("--apply and --apply-rows only apply together with --run-rule")
+    if args.apply or args.apply_rows or args.brute_force:
+        parser.error("--apply, --apply-rows and --brute-force only apply together with --run-rule")
 
     rules = load_rules(rules_path)
     print(f"Read previous workbook values only: {workbook_path}")
@@ -758,6 +837,7 @@ def main() -> None:
     print(f"Rows checked:                   {stats['rows_checked']}")
     print(f"Rules loaded:                   {stats['rules_loaded']}")
     print(f"Split rows skipped:             {stats['rows_skipped_split']}")
+    print(f"Rows protected by Review/Notes: {stats['rows_protected_by_review_notes']}")
     print(f"Rule matches:                   {stats['rule_matches']}")
     print(f"Fields updated:                 {stats['fields_updated']}")
     print(f"Skipped existing/manual fields: {stats['fields_skipped_existing_value']}")

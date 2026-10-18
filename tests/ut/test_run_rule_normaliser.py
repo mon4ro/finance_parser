@@ -177,3 +177,96 @@ def test_find_rule_by_id_errors_clearly_for_a_categoriser_prefixed_rule_id(tmp_p
         assert False, "expected ValueError"
     except ValueError as exc:
         assert "categoriser" in str(exc).lower()
+
+
+def protected_row(unified_id, raw_receiver, description="MAKSUTAPAETU", normalized_receiver="MANUAL NAME"):
+    row = base_row(unified_id, raw_receiver, description=description, normalized_receiver=normalized_receiver)
+    row[-1] = "Reviewed by hand"
+    return row
+
+
+def _read_normalized_receivers(workbook):
+    wb = load_workbook(workbook)
+    ws = wb["UnifiedTransactions"]
+    values = [ws.cell(r, 9).value for r in range(2, ws.max_row + 1)]
+    wb.close()
+    return values
+
+
+def _no_prompt(prompt=""):
+    raise AssertionError(f"unexpected prompt: {prompt!r}")
+
+
+def test_run_rule_skips_review_notes_protected_rows_by_default(tmp_path, monkeypatch, capsys):
+    workbook = tmp_path / "ParsedTransactions.xlsx"
+    rules = tmp_path / "TransactionRules.xlsx"
+    make_rules_workbook(rules)
+    make_transactions_workbook(workbook, [
+        protected_row("U1", "HOK-ELANTO"),
+        base_row("U2", "HOK-ELANTO", description="MAKSUTAPAETU", normalized_receiver="WRONG_VALUE"),
+    ])
+    monkeypatch.setattr("builtins.input", _no_prompt)
+
+    run_rule_command(workbook, rules, "BR0290", apply_all=True, apply_rows=None, dry_run=False)
+
+    assert _read_normalized_receivers(workbook) == ["MANUAL NAME", "S-BONUS"]
+    assert "Skipped 1 matching row(s) protected by Review/Notes" in capsys.readouterr().out
+
+
+def test_brute_force_requires_typed_rule_id_even_with_apply(tmp_path, monkeypatch, capsys):
+    workbook = tmp_path / "ParsedTransactions.xlsx"
+    rules = tmp_path / "TransactionRules.xlsx"
+    make_rules_workbook(rules)
+    make_transactions_workbook(workbook, [protected_row("U1", "HOK-ELANTO")])
+    prompts = []
+
+    def typed(prompt=""):
+        prompts.append(prompt)
+        return "BR0290"
+
+    monkeypatch.setattr("builtins.input", typed)
+
+    run_rule_command(workbook, rules, "BR0290", apply_all=True, apply_rows=None, dry_run=False, brute_force=True)
+
+    assert len(prompts) == 1 and "BR0290" in prompts[0]
+    assert "[PROTECTED]" in capsys.readouterr().out
+    assert _read_normalized_receivers(workbook) == ["S-BONUS"]
+
+
+def test_brute_force_wrong_confirmation_aborts_without_writing(tmp_path, monkeypatch):
+    workbook = tmp_path / "ParsedTransactions.xlsx"
+    rules = tmp_path / "TransactionRules.xlsx"
+    make_rules_workbook(rules)
+    make_transactions_workbook(workbook, [protected_row("U1", "HOK-ELANTO")])
+    before = workbook.read_bytes()
+
+    for answer in ["y", "", "br0290 "]:
+        monkeypatch.setattr("builtins.input", lambda prompt="", a=answer: a)
+        run_rule_command(workbook, rules, "BR0290", apply_all=False, apply_rows=["U1"], dry_run=False, brute_force=True)
+
+    assert workbook.read_bytes() == before
+
+
+def test_brute_force_dry_run_reports_without_prompting(tmp_path, monkeypatch, capsys):
+    workbook = tmp_path / "ParsedTransactions.xlsx"
+    rules = tmp_path / "TransactionRules.xlsx"
+    make_rules_workbook(rules)
+    make_transactions_workbook(workbook, [protected_row("U1", "HOK-ELANTO")])
+    monkeypatch.setattr("builtins.input", _no_prompt)
+
+    run_rule_command(workbook, rules, "BR0290", apply_all=False, apply_rows=None, dry_run=True, brute_force=True)
+
+    assert "[PROTECTED]" in capsys.readouterr().out
+    assert _read_normalized_receivers(workbook) == ["MANUAL NAME"]
+
+
+def test_brute_force_without_protected_rows_needs_no_confirmation(tmp_path, monkeypatch):
+    workbook = tmp_path / "ParsedTransactions.xlsx"
+    rules = tmp_path / "TransactionRules.xlsx"
+    make_rules_workbook(rules)
+    make_transactions_workbook(workbook, [base_row("U1", "HOK-ELANTO")])
+    monkeypatch.setattr("builtins.input", _no_prompt)
+
+    run_rule_command(workbook, rules, "BR0290", apply_all=True, apply_rows=None, dry_run=False, brute_force=True)
+
+    assert _read_normalized_receivers(workbook) == ["S-BONUS"]
