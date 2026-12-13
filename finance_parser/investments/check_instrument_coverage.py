@@ -10,6 +10,7 @@ import pandas as pd
 from finance_parser.common import normalise_text
 from finance_parser.investments.fetch_instrument_prices import (
     DEFAULT_INSTRUMENT_MASTER,
+    DEFAULT_INVESTMENTS_WORKBOOK,
     DEFAULT_PRICES_WORKBOOK,
 )
 from finance_parser.investments.investment_common import load_instrument_master
@@ -135,6 +136,57 @@ def find_duplicate_instrument_mappings(master: pd.DataFrame) -> dict[str, list[s
     return dupes
 
 
+def owned_instruments_from_transactions(investments_workbook: Path) -> list[str]:
+    """
+    Every distinct NormalizedInstrument that appears anywhere in
+    InvestmentTransactions - deliberately NOT scoped to active positions
+    (unlike active_instruments() above), since this is used right after the
+    parser stage, before PortfolioPositions.xlsx exists for this run at all.
+    """
+    if not investments_workbook.exists():
+        return []
+    df = pd.read_excel(investments_workbook, sheet_name="InvestmentTransactions", dtype=object)
+    if "NormalizedInstrument" not in df.columns:
+        raise ValueError(
+            f"{investments_workbook.name} sheet InvestmentTransactions has no NormalizedInstrument "
+            f"column (found: {', '.join(map(str, df.columns))}) - rerun the investment parser."
+        )
+    names =sorted(set(df["NormalizedInstrument"].map(normalise_text)) - {""})
+    return names
+
+
+def find_unclassified_before_pricing(
+    investments_workbook: Path,
+    instrument_master_path: Path,
+) -> list[str]:
+    """
+    A cheap, early version of find_coverage_gaps()'s "unclassified" check -
+    run right after the parser stage, before the (slow) price/FX/fund-
+    holdings fetches, so a brand-new instrument with no InstrumentMaster
+    row at all is caught in seconds instead of after ~1-2 minutes of
+    network calls that were never going to matter (the real gate at the end
+    would catch it regardless, just much later). Reuses this module's own
+    classification logic (_best_master_row_by_name) rather than
+    re-implementing it, so "unclassified" means the exact same thing here
+    as it does in the final gate - just checked against every instrument
+    that has ever traded (InvestmentTransactions), not just currently-
+    active ones, since positions don't exist yet to narrow that down.
+    """
+    owned = owned_instruments_from_transactions(investments_workbook)
+    master = load_instrument_master(instrument_master_path)
+    master_by_name = _best_master_row_by_name(master)
+
+    unclassified = []
+    for instrument in owned:
+        master_row = master_by_name.get(instrument)
+        instrument_type = normalise_text(master_row.get("InstrumentType", "")) if master_row is not None else ""
+        currency = normalise_text(master_row.get("Currency", "")) if master_row is not None else ""
+        if not instrument_type or not currency:
+            unclassified.append(instrument)
+
+    return unclassified
+
+
 def find_coverage_gaps(
     positions_workbook: Path,
     instrument_master_path: Path,
@@ -212,16 +264,48 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--positions-workbook", default=str(DEFAULT_POSITIONS_WORKBOOK))
     parser.add_argument("--instrument-master", default=str(DEFAULT_INSTRUMENT_MASTER))
     parser.add_argument("--prices-workbook", default=str(DEFAULT_PRICES_WORKBOOK))
+    parser.add_argument("--investments-workbook", default=str(DEFAULT_INVESTMENTS_WORKBOOK))
     parser.add_argument("--stale-days", type=int, default=DEFAULT_STALE_DAYS, help="Flag a price as stale if older than this many days.")
     parser.add_argument("--force", action="store_true", help="Report gaps but exit 0 anyway - proceed with incomplete data rather than block the pipeline.")
+    parser.add_argument(
+        "--preflight",
+        action="store_true",
+        help="Cheap early check (run right after the parser stage, before any price/FX fetch): any "
+             "instrument that has ever traded but has no InstrumentMaster classification at all. Does "
+             "NOT check price symbols/staleness/duplicates - those need positions+prices to exist yet "
+             "and are still caught by the normal (non-preflight) run at the end of the pipeline.",
+    )
     return parser
 
 
 def main() -> None:
     args = build_arg_parser().parse_args()
 
-    positions_workbook = Path(args.positions_workbook).expanduser().resolve()
     instrument_master_path = Path(args.instrument_master).expanduser().resolve()
+
+    if args.preflight:
+        investments_workbook = Path(args.investments_workbook).expanduser().resolve()
+        unclassified = find_unclassified_before_pricing(investments_workbook, instrument_master_path)
+
+        print("Preflight instrument check complete.")
+        if not unclassified:
+            print("No new/unclassified instruments found.")
+            return
+
+        print()
+        print(f"UNCLASSIFIED ({len(unclassified)}) - no InstrumentType/Currency in InstrumentMaster.xlsx:")
+        for name in unclassified:
+            print(f"  - {name}")
+        print()
+        print("Run this before continuing, to get a symbol/currency suggestion for each:")
+        print(f"  python3 -m finance_parser.investments.suggest_price_symbols --investments-workbook {investments_workbook}")
+        print("Then add a row to InstrumentMaster.xlsx for each, or rerun with --force to proceed anyway.")
+
+        if not args.force:
+            sys.exit(1)
+        return
+
+    positions_workbook = Path(args.positions_workbook).expanduser().resolve()
     prices_workbook = Path(args.prices_workbook).expanduser().resolve()
 
     gaps = find_coverage_gaps(

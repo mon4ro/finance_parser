@@ -164,6 +164,21 @@ def build_pipeline_commands(
         "--instrument-master", str(instrument_master_path),
     ]
 
+    # Cheap early version of the end-of-pipeline coverage gate: catches a
+    # brand-new instrument (no InstrumentMaster row at all) right after
+    # parsing, before spending ~1-2 minutes on price/FX/fund-holdings
+    # fetches that the real gate would make pointless anyway. Same --force
+    # bypass as the real gate - this never replaces it, just saves time
+    # when it's going to fail regardless.
+    preflight_cmd = [
+        python_executable, "-m", "finance_parser.investments.check_instrument_coverage",
+        "--preflight",
+        "--investments-workbook", str(workbooks["investments"]),
+        "--instrument-master", str(instrument_master_path),
+    ]
+    if force:
+        preflight_cmd.append("--force")
+
     prices_cmd = [
         python_executable, "-m", "finance_parser.investments.fetch_instrument_prices",
         "--instrument-master", str(instrument_master_path),
@@ -220,7 +235,10 @@ def build_pipeline_commands(
         "--output-workbook", str(workbooks["monthly_value"]),
     ]
 
-    commands = [PipelineCommand("investment parser", parse_cmd)]
+    commands = [
+        PipelineCommand("investment parser", parse_cmd),
+        PipelineCommand("new-instrument preflight check", preflight_cmd, is_gate=True),
+    ]
     if not skip_pricing:
         commands.append(PipelineCommand("instrument price fetch", prices_cmd))
     if not skip_fx:

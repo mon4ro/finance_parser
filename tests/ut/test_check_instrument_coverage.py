@@ -289,3 +289,51 @@ def test_cli_force_reports_gaps_but_exits_zero(tmp_path, monkeypatch, capsys):
     output = capsys.readouterr().out
     assert "UNCLASSIFIED" in output
     assert "proceeding anyway" in output.lower()
+
+
+def _write_investment_transactions(path, instruments, column="NormalizedInstrument"):
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "InvestmentTransactions"
+    ws.append(["Broker", column])
+    for name in instruments:
+        ws.append(["NORDNET", name])
+    wb.save(path)
+
+
+def test_preflight_flags_instrument_missing_from_master(tmp_path):
+    investments_path = tmp_path / "ParsedInvestments.xlsx"
+    master_path = tmp_path / "InstrumentMaster.xlsx"
+    _write_investment_transactions(investments_path, ["SAMPO A", "NEW TEST FUND", "SAMPO A", ""])
+    _write_master(master_path, [
+        {"Enabled": "YES", "NormalizedInstrument": "SAMPO A", "InstrumentType": "STOCK", "Currency": "EUR", "PriceSymbol": "SAMPO.HE"},
+    ])
+
+    assert check_module.find_unclassified_before_pricing(investments_path, master_path) == ["NEW TEST FUND"]
+
+
+def test_preflight_flags_master_row_without_type_or_currency(tmp_path):
+    investments_path = tmp_path / "ParsedInvestments.xlsx"
+    master_path = tmp_path / "InstrumentMaster.xlsx"
+    _write_investment_transactions(investments_path, ["HALF TEST FUND"])
+    _write_master(master_path, [
+        {"Enabled": "YES", "NormalizedInstrument": "HALF TEST FUND", "InstrumentType": "FUND", "Currency": ""},
+    ])
+
+    assert check_module.find_unclassified_before_pricing(investments_path, master_path) == ["HALF TEST FUND"]
+
+
+def test_preflight_missing_workbook_reports_nothing(tmp_path):
+    master_path = tmp_path / "InstrumentMaster.xlsx"
+    _write_master(master_path, [])
+    assert check_module.find_unclassified_before_pricing(tmp_path / "missing.xlsx", master_path) == []
+
+
+def test_preflight_missing_column_raises_clear_error(tmp_path):
+    investments_path = tmp_path / "ParsedInvestments.xlsx"
+    master_path = tmp_path / "InstrumentMaster.xlsx"
+    _write_investment_transactions(investments_path, ["SAMPO A"], column="Instrument")
+    _write_master(master_path, [])
+
+    with pytest.raises(ValueError, match="NormalizedInstrument"):
+        check_module.find_unclassified_before_pricing(investments_path, master_path)
