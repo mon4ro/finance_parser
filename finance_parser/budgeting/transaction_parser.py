@@ -31,7 +31,7 @@ from finance_parser.common import (
     append_change_log_entry,
 )
 
-from finance_parser.budgeting.parsers import op, norwegian, nordea, spankki, cash, investment_dividends
+from finance_parser.budgeting.parsers import op, op_card, norwegian, nordea, spankki, cash, investment_dividends
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -44,6 +44,7 @@ DEFAULT_OUTPUT_WORKBOOK = BUDGETING_OUTPUT_DIR / "ParsedTransactions.xlsx"
 
 SUPPORTED_PARSERS = [
     op,
+    op_card,
     norwegian,
     nordea,
     spankki,
