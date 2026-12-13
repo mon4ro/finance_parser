@@ -706,3 +706,83 @@ def test_build_positions_backfills_instrument_type_for_opening_positions(tmp_pat
 
     rows = positions[positions["NormalizedInstrument"] == "OP-EUROOPPA PIENYHTIÖT A"]
     assert list(rows["InstrumentType"]) == ["FUND", "FUND"]
+
+
+def test_standalone_subscription_rights_never_become_a_holding(tmp_path):
+    """
+    Rights kept as their own NormalizedInstrument (every master row
+    SUBSCRIPTION_RIGHT) are excluded entirely - otherwise Nordnet's
+    "MO OTTO EMISSION YHT" (rights used up) is counted as a share add and
+    leaves a phantom rights holding. The new shares, normalised into the
+    parent stock via TEMPORARY_SHARE, carry the subscription cost through the
+    VAIHTO conversion into the ordinary line.
+    """
+    path = tmp_path / "ParsedInvestments.xlsx"
+    nordnet = {"Broker": "NORDNET", "Portfolio": "1"}
+    _write_transactions(path, [
+        {**nordnet, "NormalizedInstrument": "TESTCO B", "TransactionType": "BUY", "TradeDate": "2025-01-01", "Quantity": 50, "CashAmount": -1000},
+        {**nordnet, "NormalizedInstrument": "TESTCO MO", "TransactionType": "JÄTTÖ IRROTUS", "TradeDate": "2025-02-01", "Quantity": 50, "CashAmount": 0},
+        {**nordnet, "NormalizedInstrument": "TESTCO MO", "TransactionType": "MO OTTO EMISSION YHT", "TradeDate": "2025-02-10", "Quantity": 44, "CashAmount": 0},
+        {**nordnet, "NormalizedInstrument": "TESTCO MO", "TransactionType": "POISTO AP OTTO", "TradeDate": "2025-02-12", "Quantity": 6, "CashAmount": 0},
+        {**nordnet, "NormalizedInstrument": "TESTCO B", "TransactionType": "MERKINNÄN MAKSU", "TradeDate": "2025-02-10", "Quantity": 4, "CashAmount": -40},
+        {**nordnet, "NormalizedInstrument": "TESTCO B", "TransactionType": "MERKINTÄ AP JÄTTÖ", "TradeDate": "2025-02-10", "Quantity": 4, "CashAmount": -40},
+        {**nordnet, "NormalizedInstrument": "TESTCO B", "TransactionType": "VAIHTO AP-OTTO", "TradeDate": "2025-02-20", "Quantity": 4, "CashAmount": 0},
+        {**nordnet, "NormalizedInstrument": "TESTCO B", "TransactionType": "VAIHTO AP-JÄTTÖ", "TradeDate": "2025-02-20", "Quantity": 4, "CashAmount": 0},
+    ])
+    master = tmp_path / "InstrumentMaster.xlsx"
+    _write_instrument_master(master, [], master_rows=[
+        {"NormalizedInstrument": "TESTCO B", "InstrumentType": "STOCK"},
+        {"NormalizedInstrument": "TESTCO B", "InstrumentType": "TEMPORARY_SHARE"},
+        {"NormalizedInstrument": "TESTCO MO", "InstrumentType": "SUBSCRIPTION_RIGHT"},
+    ])
+
+    positions, stats = build_positions(path, master)
+
+    assert "TESTCO MO" not in set(positions["NormalizedInstrument"])
+    rows = positions[positions["NormalizedInstrument"] == "TESTCO B"]
+    assert rows["CumulativeQuantity"].iloc[-1] == 54.0
+    assert rows["CumulativeNetInvested"].iloc[-1] == -1040.0
+    assert "POISTO AP OTTO" not in stats["unhandled_types"]
+    assert stats["negative_quantity_instruments"] == {}
+
+
+def test_rights_normalised_into_parent_stock_keep_existing_handling(tmp_path):
+    """
+    Finnair/Faron-style: the rights' master row maps to the parent stock, so
+    the name also has a STOCK row and is NOT a standalone right - the
+    existing per-TransactionType handling must stay exactly as before.
+    """
+    path = tmp_path / "ParsedInvestments.xlsx"
+    _write_transactions(path, [
+        {"Broker": "NORDNET", "Portfolio": "1", "NormalizedInstrument": "TESTAIR", "TransactionType": "BUY", "TradeDate": "2025-01-01", "Quantity": 10, "CashAmount": -100},
+        {"Broker": "NORDNET", "Portfolio": "1", "NormalizedInstrument": "TESTAIR", "InstrumentType": "SUBSCRIPTION_RIGHT", "TransactionType": "MO OTTO EMISSION YHT", "TradeDate": "2025-02-01", "Quantity": 7, "CashAmount": 0},
+    ])
+    master = tmp_path / "InstrumentMaster.xlsx"
+    _write_instrument_master(master, [], master_rows=[
+        {"NormalizedInstrument": "TESTAIR", "InstrumentType": "STOCK"},
+        {"NormalizedInstrument": "TESTAIR", "InstrumentType": "SUBSCRIPTION_RIGHT"},
+    ])
+
+    positions, _ = build_positions(path, master)
+
+    rows = positions[positions["NormalizedInstrument"] == "TESTAIR"]
+    assert list(rows["CumulativeQuantity"]) == [10.0, 17.0]
+
+
+def test_op_yhdistely_merges_interim_shares_into_ordinary_line(tmp_path):
+    path = tmp_path / "ParsedInvestments.xlsx"
+    _write_transactions(path, [
+        {"Broker": "OP", "Portfolio": "OP", "NormalizedInstrument": "TESTCO B", "TransactionType": "BUY", "TradeDate": "2025-01-01", "Quantity": 30, "CashAmount": -600},
+        {"Broker": "OP", "Portfolio": "OP", "NormalizedInstrument": "TESTCO INTERIM", "TransactionType": "BUY", "TradeDate": "2025-02-10", "Quantity": 3, "CashAmount": -30},
+        {"Broker": "OP", "Portfolio": "OP", "NormalizedInstrument": "TESTCO INTERIM", "TransactionType": "YHDISTELY - OTTO", "TradeDate": "2025-02-20", "Quantity": 3, "CashAmount": 0},
+        {"Broker": "OP", "Portfolio": "OP", "NormalizedInstrument": "TESTCO B", "TransactionType": "YHDISTELY - JÄTTÖ", "TradeDate": "2025-02-20", "Quantity": 3, "CashAmount": 0},
+    ])
+
+    positions, stats = build_positions(path, _no_instrument_master(tmp_path))
+
+    b = positions[positions["NormalizedInstrument"] == "TESTCO B"]
+    interim = positions[positions["NormalizedInstrument"] == "TESTCO INTERIM"]
+    assert b["CumulativeQuantity"].iloc[-1] == 33.0
+    assert interim["CumulativeQuantity"].iloc[-1] == 0.0
+    assert "YHDISTELY - JÄTTÖ" not in stats["unhandled_types"]
+    assert "YHDISTELY - OTTO" not in stats["unhandled_types"]

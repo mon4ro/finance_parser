@@ -98,6 +98,10 @@ QUANTITY_ADD_TYPES = {
     # TotalQuantity=0 - stays neutral, not counted here too, to avoid
     # double-counting the one real event.
     "MERKINTÄ AP JÄTTÖ",
+    # OP's equivalent of Nordnet's VAIHTO AP-JÄTTÖ: interim/temporary shares
+    # from a rights issue merged into the ordinary share line (shares
+    # delivered in). Paired with "YHDISTELY - OTTO" below.
+    "YHDISTELY - JÄTTÖ",
     # Manually-seeded pre-tracking-period holdings (see load_opening_positions()
     # and InstrumentMaster.xlsx's OpeningPositions sheet) - not a real row from
     # any broker export. A plain add is correct here since these are always
@@ -108,6 +112,7 @@ QUANTITY_ADD_TYPES = {
 QUANTITY_SUBTRACT_TYPES = {
     "SELL", "REDEMPTION",
     "VAIHTO AP-OTTO", "VAIHTO - OTTO",
+    "YHDISTELY - OTTO",
 }
 
 # A stock split is NOT a delta event - it's a ratio replacement. Confirmed
@@ -136,7 +141,19 @@ KNOWN_NEUTRAL_SPLIT_PAIR_TYPES = {"SPLIT AP OTTO"}
 # purchase would.
 # Dividends, interest, fees, tax, and deposits/withdrawals are deliberately
 # excluded - they don't represent money invested in the instrument itself.
-CASH_FLOW_TYPES = {"BUY", "SELL", "OPENING BALANCE", "VAIHTO - JÄTTÖ", "VAIHTO AP-JÄTTÖ", "JÄTTÖ SIIRTO", "MERKINTÄ AP JÄTTÖ"}
+CASH_FLOW_TYPES = {"BUY", "SELL", "OPENING BALANCE", "VAIHTO - JÄTTÖ", "VAIHTO AP-JÄTTÖ", "JÄTTÖ SIIRTO", "MERKINTÄ AP JÄTTÖ", "YHDISTELY - JÄTTÖ"}
+
+# InstrumentMaster InstrumentType for subscription rights. Rights normalised
+# into their parent stock's line (e.g. Finnair/Faron, where the rights'
+# master row maps to the ordinary stock) keep today's per-TransactionType
+# handling. Rights kept as their OWN NormalizedInstrument (every master row
+# for that name is SUBSCRIPTION_RIGHT) are never a real holding: they are
+# received, used for subscription, and any remainder removed, all within a
+# few weeks and with no price series. Their broker rows are excluded from
+# quantity/cash entirely - otherwise e.g. Nordnet's "MO OTTO EMISSION YHT"
+# (rights used up, counted as a share add for the parent-line case) leaves a
+# phantom rights holding behind.
+SUBSCRIPTION_RIGHT_TYPE = "SUBSCRIPTION_RIGHT"
 
 # Confidently understood as having NO effect on quantity or invested cash -
 # real cash-flow/informational events, not a gap in coverage. Kept separate
@@ -302,6 +319,25 @@ def instrument_type_by_name(instrument_master_path: Path) -> dict[str, str]:
             continue
         types.setdefault(name, instrument_type)
     return types
+
+
+def standalone_right_instruments(instrument_master_path: Path) -> set[str]:
+    """
+    Upper-cased NormalizedInstrument names whose every InstrumentMaster row is
+    SUBSCRIPTION_RIGHT - i.e. rights tracked as their own line rather than
+    normalised into the parent stock. See SUBSCRIPTION_RIGHT_TYPE.
+    """
+    master = load_instrument_master(instrument_master_path)
+    if len(master) == 0:
+        return set()
+
+    types_by_name: dict[str, set[str]] = {}
+    for _, row in master.iterrows():
+        name = normalise_text(row.get("NormalizedInstrument", "")).upper()
+        if not name:
+            continue
+        types_by_name.setdefault(name, set()).add(normalise_text(row.get("InstrumentType", "")).upper())
+    return {name for name, types in types_by_name.items() if types == {SUBSCRIPTION_RIGHT_TYPE}}
 
 
 def apply_average_cost_basis(active: pd.DataFrame, group_cols: list[str], average_cost_instruments: set[str]) -> pd.Series:
@@ -532,11 +568,15 @@ def build_positions(
     df["QuantityDelta"] = df.apply(classify_quantity_delta, axis=1)
     df["CashDelta"] = df.apply(classify_cash_delta, axis=1)
 
+    standalone_rights = standalone_right_instruments(instrument_master)
+    is_standalone_right = df["NormalizedInstrument"].map(lambda n: normalise_text(n).upper() in standalone_rights)
+    df.loc[is_standalone_right, ["QuantityDelta", "CashDelta"]] = 0.0
+
     known_types = (
         QUANTITY_ADD_TYPES | QUANTITY_SUBTRACT_TYPES | QUANTITY_RESET_TYPES
         | CASH_FLOW_TYPES | KNOWN_NEUTRAL_TYPES
     )
-    unhandled_mask = ~df["TransactionType"].isin(known_types)
+    unhandled_mask = ~df["TransactionType"].isin(known_types) & ~is_standalone_right
     unhandled = df.loc[unhandled_mask]
     unhandled_summary = (
         unhandled.groupby("TransactionType")
