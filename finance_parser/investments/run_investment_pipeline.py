@@ -233,6 +233,7 @@ def build_pipeline_commands(
         "--fx-rates-workbook", str(workbooks["fx_rates"]),
         "--investments-workbook", str(workbooks["investments"]),
         "--output-workbook", str(workbooks["monthly_value"]),
+        "--instrument-master", str(instrument_master_path),
     ]
 
     commands = [

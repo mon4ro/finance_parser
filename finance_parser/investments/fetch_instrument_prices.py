@@ -12,6 +12,7 @@ from pathlib import Path
 import pandas as pd
 
 from finance_parser.common import normalise_header, normalise_text
+from finance_parser.investments.investment_common import load_delisted_instruments
 from finance_parser.utilities.fresh_workbook_writer import (
     read_workbook_values_only,
     records_to_sheet_values,
@@ -116,6 +117,15 @@ def build_fetch_plan(
     """
     price_config = load_instrument_master_price_config(instrument_master_path)
     owned = owned_normalized_instruments(investments_workbook)
+
+    # Delisted instruments (InstrumentMaster DelistedDate) never get new
+    # prices - skip them entirely rather than re-requesting a dead symbol
+    # every run. Their existing price history is kept as-is; valuation from
+    # DelistedDate on uses DelistedValue instead (see
+    # investment_common.load_delisted_instruments()).
+    delisted = load_delisted_instruments(instrument_master_path)
+    is_delisted = owned["NormalizedInstrument"].map(lambda n: normalise_text(n).upper() in delisted)
+    owned = owned.loc[~is_delisted]
 
     plan = owned.merge(price_config, on="NormalizedInstrument", how="inner")
 

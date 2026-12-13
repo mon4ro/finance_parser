@@ -251,6 +251,61 @@ def load_instrument_master(path: Path | None) -> pd.DataFrame:
     return df
 
 
+def load_delisted_instruments(path: Path | None) -> dict[str, tuple[pd.Timestamp, float]]:
+    """
+    Upper-cased NormalizedInstrument -> (DelistedDate, DelistedValue) from
+    InstrumentMaster.xlsx's optional DelistedDate/DelistedValue columns.
+
+    A delisted instrument (bankruptcy, takeover, voluntary delisting) stops
+    getting new prices, so without this the coverage gate flags it as stale
+    every month and the monthly valuation carries its last traded price
+    forward forever. From DelistedDate on, price fetching skips it, the
+    coverage gate stops expecting fresh prices, and month-end valuation uses
+    DelistedValue (local currency per share; blank = 0, the bankruptcy case).
+    Holdings themselves are untouched - shares stay owned, with their cost
+    basis, until the broker books their removal.
+
+    Rows without a DelistedDate are ignored; an unparseable DelistedDate or
+    DelistedValue, or two rows giving one instrument conflicting values, is
+    an error rather than a silent guess.
+    """
+    if path is None or not path.exists():
+        return {}
+
+    try:
+        df = pd.read_excel(path, sheet_name=INSTRUMENT_MASTER_SHEET, dtype=object, engine="openpyxl")
+    except ValueError:
+        df = pd.read_excel(path, sheet_name=0, dtype=object, engine="openpyxl")
+    df.columns = [normalise_header(c) for c in df.columns]
+    if "DelistedDate" not in df.columns:
+        return {}
+
+    for col in ["Enabled", "NormalizedInstrument", "DelistedValue"]:
+        if col not in df.columns:
+            df[col] = ""
+    enabled = df["Enabled"].map(lambda v: normalise_key(v) not in {"NO", "N", "FALSE", "0", "DISABLED"})
+    df = df.loc[enabled & df["DelistedDate"].map(lambda v: not _is_blank(v))]
+
+    delisted: dict[str, tuple[pd.Timestamp, float]] = {}
+    for _, row in df.iterrows():
+        name = normalise_key(row["NormalizedInstrument"])
+        if not name:
+            continue
+        delisted_date = pd.to_datetime(row["DelistedDate"], errors="coerce")
+        if pd.isna(delisted_date):
+            raise ValueError(f"InstrumentMaster: unparseable DelistedDate {row['DelistedDate']!r} for {name}")
+        raw_value = row["DelistedValue"]
+        try:
+            value = 0.0 if _is_blank(raw_value) else float(str(raw_value).replace(",", "."))
+        except ValueError:
+            raise ValueError(f"InstrumentMaster: unparseable DelistedValue {raw_value!r} for {name}") from None
+        entry = (delisted_date.normalize(), value)
+        if name in delisted and delisted[name] != entry:
+            raise ValueError(f"InstrumentMaster: conflicting DelistedDate/DelistedValue rows for {name}")
+        delisted[name] = entry
+    return delisted
+
+
 def _master_value(rule: pd.Series, column: str) -> str:
     return normalise_text(rule.get(column, ""))
 

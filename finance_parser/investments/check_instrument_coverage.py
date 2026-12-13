@@ -13,7 +13,7 @@ from finance_parser.investments.fetch_instrument_prices import (
     DEFAULT_INVESTMENTS_WORKBOOK,
     DEFAULT_PRICES_WORKBOOK,
 )
-from finance_parser.investments.investment_common import load_instrument_master
+from finance_parser.investments.investment_common import load_delisted_instruments, load_instrument_master
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_POSITIONS_WORKBOOK = PROJECT_ROOT / "output" / "investments" / "PortfolioPositions.xlsx"
@@ -198,6 +198,7 @@ def find_coverage_gaps(
     active = active_instruments(positions_workbook)
     master = load_instrument_master(instrument_master_path)
     master_by_name = _best_master_row_by_name(master)
+    delisted = load_delisted_instruments(instrument_master_path)
 
     prices = pd.read_excel(prices_workbook, sheet_name="InstrumentPrices", dtype=object) if prices_workbook.exists() else pd.DataFrame(columns=["NormalizedInstrument", "Date"])
     if len(prices) > 0:
@@ -224,6 +225,12 @@ def find_coverage_gaps(
 
         if not instrument_type or not currency:
             unclassified.append(instrument)
+            continue
+
+        # Delisted (InstrumentMaster DelistedDate): still a real holding, but
+        # valued at DelistedValue from that date on, so no price symbol or
+        # fresh price is expected.
+        if normalise_text(instrument).upper() in delisted:
             continue
 
         if not price_symbol:

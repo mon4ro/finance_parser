@@ -8,6 +8,7 @@ import pandas as pd
 
 from finance_parser.common import normalise_header, normalise_text
 from finance_parser.investments.build_dividend_history import load_dividend_events
+from finance_parser.investments.investment_common import load_delisted_instruments
 from finance_parser.settings import get_settings
 from finance_parser.utilities.fresh_workbook_writer import (
     records_to_sheet_values,
@@ -21,6 +22,7 @@ DEFAULT_PRICES_WORKBOOK = PROJECT_ROOT / "output" / "investments" / "InstrumentP
 DEFAULT_FX_RATES_WORKBOOK = PROJECT_ROOT / "output" / "investments" / "FXRates.xlsx"
 DEFAULT_INVESTMENTS_WORKBOOK = PROJECT_ROOT / "output" / "investments" / "ParsedInvestments.xlsx"
 DEFAULT_OUTPUT_WORKBOOK = PROJECT_ROOT / "output" / "investments" / "MonthlyPositionValue.xlsx"
+DEFAULT_INSTRUMENT_MASTER = PROJECT_ROOT / "rules" / "investments" / "InstrumentMaster.xlsx"
 
 MONTHLY_VALUE_SHEET = "MonthlyPositionValue"
 MONTHLY_VALUE_COLUMNS = [
@@ -337,6 +339,7 @@ def build_monthly_values(
     investments_workbook: Path | None = None,
     *,
     as_of: date | None = None,
+    instrument_master: Path | None = None,
 ) -> tuple[pd.DataFrame, dict[str, object]]:
     positions = load_portfolio_positions(positions_workbook)
     prices = load_instrument_prices(prices_workbook)
@@ -347,6 +350,9 @@ def build_monthly_values(
         dividend_events = pd.DataFrame(columns=DIVIDEND_EVENT_COLUMNS)
 
     last_month_end = last_completed_month_end(as_of or date.today())
+    # Delisted instruments: from DelistedDate on, value at DelistedValue
+    # (0 for a bankruptcy) instead of carrying the last traded price forward.
+    delisted = load_delisted_instruments(instrument_master)
 
     group_cols = ["Broker", "Portfolio", "NormalizedInstrument"]
     rows: list[dict[str, object]] = []
@@ -391,15 +397,21 @@ def build_monthly_values(
             suffixes=("", "_price"),
         )
         with_price = with_price.merge(dividend_by_month, on="MonthEnd", how="left")
+        delisted_entry = delisted.get(normalise_text(instrument).upper())
 
         for _, r in with_price.iterrows():
             month_end = r["MonthEnd"]
+            close = r["Close"]
+            price_date = r["Date_price"] if "Date_price" in r and pd.notna(r["Date_price"]) else r["Date"]
+            if delisted_entry is not None and month_end >= delisted_entry[0]:
+                close = delisted_entry[1]
+                price_date = delisted_entry[0]
 
-            if pd.isna(r["Close"]):
+            if pd.isna(close):
                 missing_price.add((instrument, month_end.strftime("%Y-%m")))
                 continue
 
-            currency = r["Currency"] or BASE_CURRENCY
+            currency = r["Currency"] if not pd.isna(r["Currency"]) and r["Currency"] else BASE_CURRENCY
 
             if currency == BASE_CURRENCY:
                 fx_rate = 1.0
@@ -430,7 +442,7 @@ def build_monthly_values(
             # deliberately won't multiply out to MarketValueEUR for a
             # pre-split month, since PriceLocal is also on the adjusted basis.
             split_adjusted_quantity = float(r["SplitAdjustedQuantity"])
-            price_local = float(r["Close"])
+            price_local = float(close)
             market_value_eur = round(split_adjusted_quantity * price_local * fx_rate, 2)
             net_invested = round(float(r["CumulativeNetInvested"]), 2)
             unrealized_gain_eur = round(market_value_eur + net_invested, 2)
@@ -448,7 +460,7 @@ def build_monthly_values(
                 "CumulativeQuantity": quantity,
                 "PriceLocal": price_local,
                 "InstrumentCurrency": currency,
-                "PriceDate": r["Date_price"].strftime("%Y-%m-%d") if "Date_price" in r and pd.notna(r["Date_price"]) else r["Date"].strftime("%Y-%m-%d"),
+                "PriceDate": price_date.strftime("%Y-%m-%d"),
                 "FXRate": fx_rate,
                 "FXDate": fx_date.strftime("%Y-%m-%d") if pd.notna(fx_date) else "",
                 "MarketValueEUR": market_value_eur,
@@ -526,6 +538,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--fx-rates-workbook", default=str(DEFAULT_FX_RATES_WORKBOOK))
     parser.add_argument("--investments-workbook", default=str(DEFAULT_INVESTMENTS_WORKBOOK), help="Source of dividend/tax events and Nordnet/EVLI cash balances.")
     parser.add_argument("--output-workbook", default=str(DEFAULT_OUTPUT_WORKBOOK))
+    parser.add_argument("--instrument-master", default=str(DEFAULT_INSTRUMENT_MASTER), help="Source of DelistedDate/DelistedValue.")
     parser.add_argument("--dry-run", action="store_true")
     return parser
 
@@ -549,7 +562,12 @@ def main() -> None:
     investments_workbook = Path(args.investments_workbook).expanduser().resolve()
     output_workbook = Path(args.output_workbook).expanduser().resolve()
 
-    monthly_values, stats = build_monthly_values(positions_workbook, prices_workbook, fx_rates_workbook, investments_workbook)
+    instrument_master = Path(args.instrument_master).expanduser().resolve()
+
+    monthly_values, stats = build_monthly_values(
+        positions_workbook, prices_workbook, fx_rates_workbook, investments_workbook,
+        instrument_master=instrument_master,
+    )
 
     print("Monthly position value rebuild complete." if not args.dry_run else "Dry run complete.")
     print(f"Last completed month-end used: {stats['last_month_end']}")
