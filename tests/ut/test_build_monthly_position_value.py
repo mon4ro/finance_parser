@@ -770,3 +770,39 @@ def test_no_cash_balance_rows_for_untracked_brokers(tmp_path):
 
     assert stats["cash_balance_rows"] == 0
     assert "CASH" not in set(result["NormalizedInstrument"])
+
+
+def test_same_day_position_rows_use_the_end_of_day_quantity(tmp_path):
+    """
+    Several position rows on one date (e.g. a demerger's paired VAIHTO
+    AP-JÄTTÖ +N / VAIHTO AP-OTTO -N) are written by
+    build_portfolio_positions.py in cumulative order - the month-end value
+    must use the LAST row of that day, never an intermediate one. A
+    non-stable sort by Date over the whole sheet used to reorder same-day
+    rows (only reproducible with a realistically sized sheet, many
+    instruments with interleaved dates), so a month-end could pick the
+    in-between quantity.
+    """
+    positions_path = tmp_path / "PortfolioPositions.xlsx"
+    prices_path = tmp_path / "InstrumentPrices.xlsx"
+    fx_path = tmp_path / "FXRates.xlsx"
+
+    intermediate = 999
+    rows, prices = [], []
+    for inst in range(30):
+        name = f"TESTCO{inst}"
+        base = {"Broker": "NORDNET", "Portfolio": "1", "NormalizedInstrument": name, "CumulativeNetInvested": -100}
+        prices.append({"NormalizedInstrument": name, "Date": "2019-12-31", "Close": 1.0, "Currency": "EUR"})
+        for d in range(28):
+            day = (pd.Timestamp("2020-01-01") + pd.Timedelta(days=37 * d + inst)).strftime("%Y-%m-%d")
+            if d % 5 == 0:
+                rows.append({**base, "Date": day, "CumulativeQuantity": intermediate})
+            rows.append({**base, "Date": day, "CumulativeQuantity": 10 + d})
+    _positions(positions_path, rows)
+    _prices(prices_path, prices)
+    _fx(fx_path, [])
+
+    result, _ = build_monthly_values(positions_path, prices_path, fx_path, as_of=date(2023, 3, 5))
+
+    assert len(result) > 0
+    assert intermediate not in set(result["CumulativeQuantity"])

@@ -115,7 +115,11 @@ def load_portfolio_positions(path: Path) -> pd.DataFrame:
         df["InstrumentType"] = ""
     df["InstrumentType"] = df["InstrumentType"].map(normalise_text)
 
-    return df.dropna(subset=["Date"]).sort_values("Date")
+    # Stable sort: same-day rows (e.g. a corporate action's paired +N/-N
+    # rows) must keep build_portfolio_positions.py's cumulative order, so the
+    # last row of a day is the real end-of-day quantity. pandas' default
+    # sort is not stable and did reorder real same-day rows.
+    return df.dropna(subset=["Date"]).sort_values("Date", kind="stable")
 
 
 def load_instrument_prices(path: Path) -> pd.DataFrame:
@@ -360,7 +364,9 @@ def build_monthly_values(
     missing_fx: set[tuple[str, str]] = set()
 
     for (broker, portfolio, instrument), group in positions.groupby(group_cols, sort=False):
-        group = group.sort_values("Date")
+        # One row per date - the day's last (end-of-day) row - so merge_asof
+        # below can never pick an intermediate same-day quantity.
+        group = group.sort_values("Date", kind="stable").groupby("Date", sort=False).tail(1)
         owner = normalise_text(group["PortfolioOwner"].iloc[0]) if "PortfolioOwner" in group.columns else ""
         portfolio_type = normalise_text(group["PortfolioType"].iloc[0]) if "PortfolioType" in group.columns else ""
         instrument_type = normalise_text(group["InstrumentType"].iloc[0]) if "InstrumentType" in group.columns else ""
